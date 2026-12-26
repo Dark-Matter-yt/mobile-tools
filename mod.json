@@ -2,7 +2,7 @@
   "name": "mobile-tools",
   "displayName": "Mobile Tools",
   "author": "Dark",
-  "version": "3.2.3",
+  "version": "3.3.0",
   "description": "Quick bar + tabbed menu: help builders, build planner, auto mine, auto Heal, speed boost, anti-grief with rebuild, overlays, and user detection.",
   "minGameVersion": 146,
   "hidden": true
