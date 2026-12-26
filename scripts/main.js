@@ -21,7 +21,7 @@ var S = {
   // unit
   heal: false, healAt: 35, goCore: false, camFollow: false, speedIdx: 0, wantUnit: "", manualOverride: false,
   // anti grief
-  grief: true, griefPublic: false, griefRebuild: false, griefAll: false, griefLevel: 1,
+  grief: true, griefPublic: false, griefRebuild: false, griefAll: false, griefLevel: 1, griefMarks: true, griefLinks: true, danger: true, helpMove: 0,
   // squad (your own units)
   squadMode: "follow", squadForm: "circle", squadSpacing: 3, squadDist: 5, squadRadius: 25, squadShoot: false, squadVia: "game", squadOrbitR: 8, squadOrbitSpeed: 60, squadOrbitDir: 1,
   // misc
@@ -59,6 +59,11 @@ var fr = 0, sqPhaseT = 0, assistSearchAt = 0, planAt = 0, planSize = -1, planNX 
 var healRP = null, healRPAt = 0, rebuildAt = 0, oreVerAt = 0, rangeAt = 0, rangeList = [], profNs = 0, profFrames = 0, profMs = 0;
 var chatSpots = [], lastTopLine = "", gotoPos = null, spotBtn = null, lastSpotTxt = "", spotAt = 0;
 var lite = false, liteSince = 0, fpsOkSince = 0, perfAt = 0, profWorst = 0, profMax = 0, wallJob = null, wallRes = {}, rangeJob = null;
+var holdFlags = {};
+var cuts = [], cutNews = {}, relink = [], relinkAt = 0;
+var HELP_MOVES = ["Circle them", "Hover beside them", "Follow behind them", "Stay still in build range", "Square", "Triangle", "Figure eight"];
+var shapeDist = 0;
+var griefPlanned = 0, griefCheckAt = 0; // removed blocks currently sitting in your build planner
 var viewPos = null, viewCX = 0, viewCY = 0, viewTouch = false, viewTX = 0, viewTY = 0, viewVec = new Packages.arc.math.geom.Vec2();
 var lastTexts = {}, textsSeen = 0, chatReadOk = null, pendingTexts = [];
 var respawnPos = null, ownerSeen = {}, modSeen = {}, lastPing = 0, pingDue = 0, detectAt = 0, infoCache = "", infoAt2 = 0, worldStart = Time.millis();
@@ -225,6 +230,56 @@ function escort(u, t){
   driveVel(u, (Tmp.v2.x - u.x) * 0.15 + tvx, (Tmp.v2.y - u.y) * 0.15 + tvy, t.x, t.y);
 }
 
+// fly a square, triangle or figure eight around the player
+function shapeMove(u, t){
+  if(!u.type.flying){ moveToward(u, t.x, t.y, 60); return; }
+  var r = S.orbit * 8, sp = Math.min(u.speed() * 0.7, 5);
+  shapeDist += sp * Time.delta;
+  var x, y;
+  if(S.helpMove == 6){
+    var a = shapeDist / (r * 1.2);
+    x = Math.sin(a) * r * 1.5; y = Math.sin(a) * Math.cos(a) * r * 1.5;
+  }else{
+    var sides = S.helpMove == 4 ? 4 : 3;
+    var side = 2 * r * Math.sin(Math.PI / sides);
+    var d = shapeDist % (side * sides);
+    var i = Math.floor(d / side), f = d / side - i;
+    var start = S.helpMove == 4 ? Math.PI / 4 : Math.PI / 2;
+    var a0 = start + i * 2 * Math.PI / sides, a1 = start + (i + 1) * 2 * Math.PI / sides;
+    x = (Math.cos(a0) + (Math.cos(a1) - Math.cos(a0)) * f) * r;
+    y = (Math.sin(a0) + (Math.sin(a1) - Math.sin(a0)) * f) * r;
+  }
+  var tvx = t.vel ? t.vel.x : 0, tvy = t.vel ? t.vel.y : 0;
+  driveVel(u, (t.x + x - u.x) * 0.2 + tvx, (t.y + y - u.y) * 0.2 + tvy, t.x, t.y);
+}
+
+// look at every core of my team and return the one nearest to a point
+function coreNear(x, y){
+  var cores = Vars.player.team().cores();
+  var best = null, bd = 1e12;
+  for(var i = 0; i < cores.size; i++){
+    var c = cores.get(i);
+    var d = Mathf.dst(c.x, c.y, x, y);
+    if(d < bd){ bd = d; best = c; }
+  }
+  return best;
+}
+
+// how the unit moves around the player it is helping
+function helpMove(u, t){
+  if(S.helpMove == 0){ orbit(u, t); return; }
+  if(S.helpMove == 1){ escort(u, t); return; }
+  if(S.helpMove == 2){
+    Tmp.v2.trns(t.rotation + 180, S.escortDist * 8).add(t.x, t.y);
+    var tvx = t.vel ? t.vel.x : 0, tvy = t.vel ? t.vel.y : 0;
+    driveVel(u, (Tmp.v2.x - u.x) * 0.15 + tvx, (Tmp.v2.y - u.y) * 0.15 + tvy, t.x, t.y);
+    return;
+  }
+  if(S.helpMove >= 4){ shapeMove(u, t); return; }
+  // stay still, only moving once they are far off
+  if(moveToward(u, t.x, t.y, Vars.buildingRange - 60)) u.vel.setZero();
+}
+
 // ---------- help builders ----------
 // plans we copied from someone we were helping must not linger once the help is over
 function dropCopied(u){
@@ -276,14 +331,12 @@ function assistTick(u, core){
   // helped player is very far away: respawn at the core closest to THEM, if that is much nearer than I am
   if(S.farReset && Time.millis() - lastReset > 15000){
     var dFar = Mathf.dst(u.x, u.y, tu.x, tu.y);
-    var tcore = Vars.state.teams.closestCore(tu.x, tu.y, Vars.player.team());
+    var tcore = coreNear(tu.x, tu.y);
     if(tcore != null && dFar > S.farTiles * 8 && Mathf.dst(tcore.x, tcore.y, tu.x, tu.y) < dFar - 160){
       lastReset = Time.millis();
-      // the game respawns you at the core nearest to where you are, so park the dead player next to them
-      respawnPos = {x: tu.x, y: tu.y, until: Time.millis() + 6000};
-      toast("Respawning at the core nearest " + dname(p));
-      try{ Call.unitClear(Vars.player); }catch(err){ Vars.player.clearUnit(); }
-      Vars.player.set(tu.x, tu.y);
+      // same as tapping that core: respawns you there, wherever you are now
+      toast("Respawning at core " + tcore.tileX() + "," + tcore.tileY() + " near " + dname(p));
+      Call.buildingControlSelect(Vars.player, tcore);
       return true;
     }
   }
@@ -319,10 +372,10 @@ function assistTick(u, core){
     u.updateBuilding = true;
     var px = plan.drawx(), py = plan.drawy();
     var br = (u.type.buildRange > 0 ? u.type.buildRange : Vars.buildingRange) - 50;
-    var reach = br - (S.circle ? S.orbit : S.escortDist) * 8;
-    if(Mathf.dst(tu.x, tu.y, px, py) < reach){
+    var reach = br - (S.helpMove == 0 || S.helpMove >= 4 ? S.orbit * (S.helpMove == 6 ? 1.5 : 1) : S.escortDist) * 8;
+    if(S.helpMove != 3 && Mathf.dst(tu.x, tu.y, px, py) < reach){
       assistHold = false;
-      if(S.circle) orbit(u, tu); else escort(u, tu);
+      helpMove(u, tu);
       return true;
     }
     // fly into build range once, then stop dead (only move again if they get well out of range)
@@ -337,7 +390,7 @@ function assistTick(u, core){
 
   if(S.targetId != -1){
     if(S.mine && S.mineMatch && tu.mineTile != null){ dropCopied(u); return false; } // let auto mine join them
-    if(S.circle) orbit(u, tu); else escort(u, tu);
+    helpMove(u, tu);
     return true;
   }
   // helping anyone: stay put for a few seconds when they pause, instead of rushing off to mine
@@ -399,6 +452,17 @@ function plannerTick(u){
 }
 
 // ---------- rebuild destroyed / removed blocks ----------
+// fly toward a spot until it is in build range, then stop dead and stay put.
+// It only starts moving again if the spot ends up well out of range (the extra 40 stops it flip-flopping).
+function approachAndStop(u, x, y, br, key){
+  var d = Mathf.dst(u.x, u.y, x, y);
+  if(holdFlags[key]){ if(d > br + 40) holdFlags[key] = false; }
+  else if(d < br) holdFlags[key] = true;
+  if(holdFlags[key]){ u.vel.setZero(); return true; }
+  moveToward(u, x, y, br - 30);
+  return false;
+}
+
 function rebuildTick(u){
   if(!u.canBuild()) return false;
   var q = u.team.data().plans;
@@ -415,6 +479,7 @@ function rebuildTick(u){
       q.removeFirst();
     }else if(Build.validPlace(blk, u.team, bp.x, bp.y, bp.rotation)){
       ourPlan = new BuildPlan(bp.x, bp.y, bp.rotation, blk, bp.config);
+      holdFlags["rebuild"] = false;
       u.addBuild(ourPlan);
       q.addLast(q.removeFirst());
     }else{
@@ -424,29 +489,101 @@ function rebuildTick(u){
   }
   if(ourPlan == null || cur.x != ourPlan.x || cur.y != ourPlan.y) return false;
   u.updateBuilding = true;
-  moveToward(u, cur.drawx(), cur.drawy(), Vars.buildingRange - 60);
+  approachAndStop(u, cur.drawx(), cur.drawy(), Vars.buildingRange - 60, "rebuild");
   return true;
 }
 
-function queueRebuild(list){
+// ---------- removed blocks -> build planner ----------
+function isBuilt(r){
+  var t = Vars.world.tile(r.x, r.y);
+  if(t == null || t.block() != r.block || t.build == null) return false;
+  if(t.build.tileX() != r.x || t.build.tileY() != r.y) return false;
+  return !r.block.rotate || t.build.rotation == r.rot;
+}
+
+// marks every record as built / planned / missing
+function checkRemoved(){
+  var planned = {};
+  if(alive()){
+    var q = me().plans;
+    for(var i = 0; i < q.size; i++){
+      var pl = q.get(i);
+      if(!pl.breaking && pl.block != null) planned[pl.x + "," + pl.y + "," + pl.block.id] = true;
+    }
+  }
+  var now = Time.millis();
+  griefPlanned = 0;
+  for(var k = 0; k < removed.length; k++){
+    var r = removed[k];
+    var built = isBuilt(r);
+    if(built && !r.done) r.doneAt = now;
+    r.done = built;
+    r.planned = !built && planned[r.x + "," + r.y + "," + r.block.id] == true;
+    if(r.planned) griefPlanned++;
+  }
+}
+
+function griefCounts(){
+  checkRemoved();
+  var c = {built: 0, planned: 0, missing: 0};
+  for(var i = 0; i < removed.length; i++) c[removed[i].done ? "built" : removed[i].planned ? "planned" : "missing"]++;
+  return c;
+}
+
+// puts every block in the list that isn't built or planned into the game's build planner.
+// auto = only ones never queued before, so plans you cancel stay cancelled
+function queueRebuild(list, auto){
+  if(!alive() || !me().canBuild()) return 0;
   var u = me();
-  var q = u.team.data().plans;
-  var n = 0, rest = [];
+  dropCopied(u);
+  checkRemoved();
+  var n = 0;
+  for(var i = 0; i < list.length; i++){
+    var r = list[i];
+    if(r.done || r.planned || (auto && r.sent)) continue;
+    u.addBuild(new BuildPlan(r.x, r.y, r.rot, r.block, r.cfg));
+    r.sent = true; r.planned = true; n++;
+  }
+  if(n > 0){ griefPlanned += n; u.updateBuilding = true; ourPlan = null; plannerSkipUntil = 0; }
+  return n;
+}
+
+function cancelRebuild(){
+  if(alive()){
+    checkRemoved();
+    var u = me(), drop = [];
+    for(var i = 0; i < u.plans.size; i++){
+      var pl = u.plans.get(i);
+      for(var k = 0; k < removed.length; k++){
+        var r = removed[k];
+        if(r.planned && !pl.breaking && pl.x == r.x && pl.y == r.y && pl.block == r.block){ drop.push(pl); break; }
+      }
+    }
+    for(var j = 0; j < drop.length; j++) u.plans.remove(drop[j], true);
+    checkRemoved();
+  }
+  griefPlanned = 0;
+}
+
+// boxes on the map: red = missing, yellow = in build planner, green = built (for 10s)
+function drawGrief(){
+  if(!S.griefMarks || !Vars.state.isGame() || (removed.length == 0 && cuts.length == 0)) return;
+  var now = Time.millis();
+  Draw.z(Layer.overlayUI);
+  Lines.stroke(1.2);
   for(var i = 0; i < removed.length; i++){
     var r = removed[i];
-    if(list.indexOf(r) < 0){ rest.push(r); continue; }
-    var t = Vars.world.tile(r.x, r.y);
-    if(t != null && t.block() == r.block) continue;
-    try{
-      q.addLast(new Packages.mindustry.game.Teams$BlockPlan(r.x, r.y, r.rot, r.block.id, r.cfg));
-    }catch(err){
-      u.addBuild(new BuildPlan(r.x, r.y, r.rot, r.block, r.cfg));
-    }
-    n++;
+    if(r.done && !(now - r.doneAt < 10000)) continue;
+    Draw.color(r.done ? Color.green : r.planned ? Color.yellow : Color.scarlet, 0.9);
+    Lines.square(r.x * 8 + r.block.offset, r.y * 8 + r.block.offset, r.block.size * 4);
   }
-  removed = rest;
-  if(n > 0) S.rebuild = true;
-  return n;
+  Draw.color(Color.orange, 0.9);
+  for(var j = 0; j < cuts.length; j++){
+    if(!stillCut(cuts[j])) continue;
+    var a = Vars.world.build(cuts[j].x, cuts[j].y), o = Vars.world.build(cuts[j].pos);
+    Lines.line(a.x, a.y, o.x, o.y);
+  }
+  Draw.reset();
 }
 
 // ---------- heal: go to a repair point (or the core) when low on health ----------
@@ -1208,9 +1345,9 @@ function runBrain(u, core){
     return true;
   }
   if(S.heal && healTick(u, core)){ u.mineTile = null; mineInfo = ""; return true; }
-  if(S.assist && assistTick(u, core)){ u.mineTile = null; mineInfo = ""; return true; }
+  if(S.assist && griefPlanned == 0 && assistTick(u, core)){ u.mineTile = null; mineInfo = ""; return true; }
   if(S.rebuild && rebuildTick(u)){ u.mineTile = null; mineInfo = ""; return true; }
-  if(S.buildNav && plannerTick(u)){ u.mineTile = null; mineInfo = ""; return true; }
+  if((S.buildNav || griefPlanned > 0) && plannerTick(u)){ u.mineTile = null; mineInfo = ""; return true; }
   if(S.mine) return mineTick(u, core);
   return false;
 }
@@ -1221,6 +1358,10 @@ function modUpdate(){
   holdMineOn = false;
   if(Vars.state.isGame()){
     try{ detectTick(); }catch(err){}
+    try{ saveTick(); }catch(err){}
+    try{ dangerTick(); }catch(err){}
+    try{ cutTick(); }catch(err){ Log.err(err); relink = []; }
+    if(Time.millis() - griefCheckAt > 500){ griefCheckAt = Time.millis(); try{ checkRemoved(); }catch(err){ Log.err(err); } }
     try{ coordTick(); }catch(err){}
     try{ viewTick(); }catch(err){ viewBack(); }
     try{ scanTick(); }catch(err){ wallJob = null; }
@@ -1399,6 +1540,7 @@ function modDraw(){
 Events.run(EventType.Trigger.draw, () => {
   var t0 = Time.nanos();
   modDraw();
+  try{ drawGrief(); }catch(err){ Draw.reset(); }
   var dt = Time.nanos() - t0;
   profNs += dt;
   if(dt > profWorst) profWorst = dt;
@@ -1422,6 +1564,12 @@ Events.on(EventType.BlockBuildBeginEvent, e => {
     if(blk == null || blk == Blocks.air) return;
     var cfg = null;
     try{ if(cb.prevBuild != null && cb.prevBuild.size > 0) cfg = cb.prevBuild.first().config(); }catch(err2){}
+    for(var i = removed.length - 1; i >= 0; i--){
+      var o = removed[i];
+      if(o.x != e.tile.x || o.y != e.tile.y) continue;
+      if(!o.done && o.block != blk) return;
+      removed.splice(i, 1);
+    }
     removed.push({x: e.tile.x, y: e.tile.y, rot: cb.rotation, block: blk, cfg: cfg, pid: pl.id, name: dname(pl), t: Time.millis()});
     if(removed.length > 500) removed.shift();
   }catch(err){ Log.err(err); }
@@ -1455,10 +1603,10 @@ Events.on(EventType.BlockBuildEndEvent, e => {
     if(S.griefRebuild && (S.griefAll || flagged[p.id]) && alive()){
       var theirs = removed.filter(r => r.pid == p.id);
       if(theirs.length > 0){
-        var n = queueRebuild(theirs);
+        var n = queueRebuild(theirs, true);
         if(n > 0 && now - lastRebuildToast > 3000){
           lastRebuildToast = now;
-          toast("Rebuilding blocks removed by " + dname(p));
+          toast("Added " + n + " blocks removed by " + dname(p) + " to build planner");
         }
       }
     }
@@ -1477,9 +1625,114 @@ Events.on(EventType.WorldLoadEvent, e => {
   worldStart = Time.millis();
   if(S.announce) pingDue = Time.millis() + 6000;
   sqClear(); sqTapMode = null;
-  chatSpots = []; lastTopLine = ""; gotoPos = null; lastTexts = {}; viewBack();
+  chatSpots = []; lastTopLine = ""; gotoPos = null; lastTexts = {}; viewBack(); griefPlanned = 0; dangers = []; dangerSeen = {}; cuts = []; cutNews = {}; relink = [];
   S.goCore = false;
 });
+
+// ---------- power node disconnects ----------
+function isNode(b){ return b != null && b.block instanceof Packages.mindustry.world.blocks.power.PowerNode; }
+function stillCut(c){
+  var b = Vars.world.build(c.x, c.y);
+  return isNode(b) && Vars.world.build(c.pos) != null && !b.power.links.contains(c.pos);
+}
+
+Events.on(EventType.ConfigEvent, e => {
+  try{
+    var pl = e.player, b = e.tile;
+    if(pl == null || pl == Vars.player || pl.team() != Vars.player.team() || isTrusted(pl) || !isNode(b)) return;
+    var pos = Number(e.value);
+    if(isNaN(pos) || b.power.links.contains(pos)) return; // a new link, not a disconnect
+    var x = b.tileX(), y = b.tileY();
+    cuts = cuts.filter(c => !(c.x == x && c.y == y && c.pos == pos));
+    cuts.push({x: x, y: y, pos: pos, name: dname(pl)});
+    if(cuts.length > 200) cuts.shift();
+    if(S.griefLinks){
+      var n = cutNews[pl.id];
+      if(n == null) n = cutNews[pl.id] = {count: 0, name: dname(pl)};
+      n.count++; n.x = x; n.y = y; n.at = Time.millis();
+    }
+  }catch(err){ Log.err(err); }
+});
+
+// one warning per burst, and reconnecting one link at a time so the server doesn't rate limit us
+function cutTick(){
+  var now = Time.millis();
+  for(var id in cutNews){
+    var n = cutNews[id];
+    if(now - n.at < 1500) continue;
+    var msg = n.name + ": disconnected " + n.count + " power link(s) @" + n.x + "," + n.y;
+    delete cutNews[id];
+    griefLog.unshift(msg);
+    if(griefLog.length > 12) griefLog.pop();
+    chatAlert(msg);
+    addSpots(msg);
+  }
+  if(relink.length > 0 && now - relinkAt > 250){
+    relinkAt = now;
+    var c = relink.shift();
+    if(stillCut(c)) Vars.world.build(c.x, c.y).configure(new java.lang.Integer(c.pos));
+  }
+}
+
+// ---------- remember settings between restarts ----------
+// automation that moves your unit is left out on purpose, so nothing starts by itself
+var NOSAVE = {assist: 1, mine: 1, goCore: 1, targetId: 1, tab: 1, wantUnit: 1, squadMode: 1, owner: 1};
+var lastSaved = "", saveAt = 0;
+function settingsText(){
+  var o = {};
+  for(var k in S){
+    var t = typeof S[k];
+    if(!NOSAVE[k] && k.indexOf("squad") != 0 && (t == "boolean" || t == "number" || t == "string")) o[k] = S[k];
+  }
+  return JSON.stringify(o);
+}
+function loadSettings(){
+  try{
+    var o = JSON.parse(String(Core.settings.getString("mt-all", "{}")));
+    for(var k in o) if(!NOSAVE[k] && typeof o[k] == typeof S[k]) S[k] = o[k];
+  }catch(err){ Log.err(err); }
+  lastSaved = settingsText();
+}
+function saveTick(){
+  if(Time.millis() - saveAt < 1000) return;
+  saveAt = Time.millis();
+  var now = settingsText();
+  if(now != lastSaved){ lastSaved = now; Core.settings.put("mt-all", now); }
+}
+
+// ---------- danger warnings ----------
+var dangers = [], dangerSeen = {}, dangerAt = 0;
+function dangerWarn(key, msg, x, y){
+  var now = Time.millis();
+  if(dangerSeen[key] > now) return;
+  dangerSeen[key] = now + 60000;
+  dangers.unshift({msg: msg, x: x, y: y});
+  if(dangers.length > 8) dangers.pop();
+  chatAlert(msg);
+  addSpots(msg);
+}
+
+Events.on(EventType.BlockBuildBeginEvent, e => {
+  try{
+    if(!S.danger || e.breaking || e.unit == null || !e.unit.isPlayer() || e.team != Vars.player.team()) return;
+    var pl = e.unit.getPlayer(), cb = e.tile.build;
+    if(pl == null || pl == Vars.player || isTrusted(pl) || cb == null || cb.current != Blocks.thoriumReactor) return;
+    var x = e.tile.x, y = e.tile.y, core = coreNear(x * 8, y * 8);
+    if(core != null && Mathf.dst(core.x, core.y, x * 8, y * 8) <= 30 * 8)
+      dangerWarn("near" + x + "," + y, dname(pl) + ": thorium reactor near core @" + x + "," + y, x, y);
+  }catch(err){ Log.err(err); }
+});
+
+// a heating reactor has lost its coolant (none, or the wrong liquid feeding it)
+function dangerTick(){
+  if(!S.danger || Time.millis() - dangerAt < 1000) return;
+  dangerAt = Time.millis();
+  var list = Vars.player.team().data().getBuildings(Blocks.thoriumReactor);
+  for(var i = 0; i < list.size; i++){
+    var b = list.get(i);
+    if(b.heat > 0.2) dangerWarn("hot" + b.tileX() + "," + b.tileY(), "Reactor overheating @" + b.tileX() + "," + b.tileY(), b.tileX(), b.tileY());
+  }
+}
 
 // ---------- building helpers ----------
 function undoLast(n){
@@ -1524,6 +1777,7 @@ function statusText(){
     if(assistInfo == "helping" && lastTargetId != -1){ var hp = Groups.player.getByID(lastTargetId); if(hp != null) hn = " " + dname(hp); }
     s.push("help:" + (p == null ? "anyone" : dname(p) + (!sameTeam(p) ? " (other team, not helping)" : "")) + (assistInfo != "" ? " [" + assistInfo + (p == null ? hn : "") + "]" : ""));
   }
+  if(griefPlanned > 0) s.push("restoring:" + griefPlanned);
   if(S.rebuild) s.push("rebuild" + (alive() ? "(" + me().team.data().plans.size + ")" : ""));
   if(S.wantUnit != "") s.push("unit:" + S.wantUnit);
   if(sqOrder.length > 0) s.push("squad:" + sqOrder.length + " " + S.squadMode + (S.squadShoot ? "+shoot" : ""));
@@ -1567,7 +1821,12 @@ try{
   var mk = String(Core.settings.getString("mt-marked", "")).split("\n");
   for(var mi = 0; mi < mk.length; mi++) if(mk[mi].length > 0) ignored[mk[mi]] = true;
 }catch(err){}
+try{
+  S.helpMove = parseInt(String(Core.settings.getString("mt-helpmove", "0")));
+  if(!(S.helpMove >= 0 && S.helpMove < HELP_MOVES.length)) S.helpMove = 0;
+}catch(err){ S.helpMove = 0; }
 loadTrusted();
+loadSettings();
 
 Events.on(EventType.ClientLoadEvent, e => {
   try{
@@ -1595,6 +1854,9 @@ Events.on(EventType.ClientLoadEvent, e => {
   }
   function toggle(p, label, key){ p.check(label, S[key], mkBoolc(v => { S[key] = v; })).left().row(); }
   function btn(p, label, run){ p.button(label, mkRun(run)).growX().height(46).pad(2).row(); }
+  var advOpen = {};
+  // these options are always shown now
+  function more(p, id, fill){ fill(); }
   function slide(p, label, key, min, max, step){
     var sl = new Packages.arc.scene.ui.Slider(min, max, step, false);
     var lab = new Packages.arc.scene.ui.Label("");
@@ -1666,7 +1928,7 @@ Events.on(EventType.ClientLoadEvent, e => {
       barToggle(holder, "add", "Heal", "heal");
       barToggle(holder, "eye", "Me", "camFollow");
       barToggle(holder, "chartBar", "Stats", "monitor");
-      barButton(holder, "cancel", "Stop", () => { S.assist = false; S.mine = false; S.rebuild = false; S.goCore = false; S.heal = false; gotoPos = null; viewBack(); });
+      barButton(holder, "cancel", "Stop", () => { S.assist = false; S.mine = false; S.rebuild = false; S.goCore = false; S.heal = false; gotoPos = null; viewBack(); cancelRebuild(); });
       barButton(holder, null, "-", () => { S.barMin = true; Core.settings.put("mt-min", true); Core.app.post(mkRun(() => buildBar())); });
       holder.row();
       smallLabel(holder.label(mkProv(() => statusText())).colspan(10).left().width(340).wrap());
@@ -1872,7 +2134,7 @@ Events.on(EventType.ClientLoadEvent, e => {
           S.griefRebuild = true;
           var mine = removed.filter(r => r.pid == q.id);
           var n = (alive() && mine.length > 0) ? queueRebuild(mine) : 0;
-          toast("Watching " + nm + (n > 0 ? ", queued " + n + " rebuilds" : ""));
+          toast("Watching " + nm + (n > 0 ? ", added " + n + " to build planner" : ""));
           rebuildPicker.hide();
           refresh();
         });
@@ -1899,12 +2161,37 @@ Events.on(EventType.ClientLoadEvent, e => {
     toggle(p, "Help builders", "assist");
     var tp = S.targetId == -1 ? null : Groups.player.getByID(S.targetId);
     btn(p, "Helping: " + (tp == null ? "anyone who is building" : dname(tp)) + " (tap to change)", openPicker);
+    more(p, "help", () => {
     btn(p, "Only help builders within " + (S.helpTiles >= 9999 ? "any distance" : S.helpTiles + " tiles") + " of me (tap to change)", () => {
       S.helpTiles = HELP_DIST[(HELP_DIST.indexOf(S.helpTiles) + 1) % HELP_DIST.length];
       refresh();
     });
-    toggle(p, "Circle around the player", "circle");
-    btn(p, "Not circling: stay " + S.escortDist + " tiles beside them (tap to change)", () => { S.escortDist = ESCORT[(ESCORT.indexOf(S.escortDist) + 1) % ESCORT.length]; refresh(); });
+    var cores = alive() ? Vars.player.team().cores() : null;
+    if(cores != null){
+      var tp = S.targetId != -1 ? Groups.player.getByID(S.targetId) : null;
+      if(tp == null && lastTargetId != -1) tp = Groups.player.getByID(lastTargetId);
+      if(tp != null && tp.dead()) tp = null;
+      var nearest = tp != null ? coreNear(tp.unit().x, tp.unit().y) : null;
+      p.add("Your team's cores (" + cores.size + "):").left().row();
+      for(var ci = 0; ci < cores.size; ci++){
+        var co = cores.get(ci);
+        var line = "@" + co.tileX() + "," + co.tileY();
+        if(tp != null) line += " - " + Math.round(Mathf.dst(co.x, co.y, tp.unit().x, tp.unit().y) / 8) + " tiles from " + dname(tp);
+        if(nearest == co) line = "[green]" + line + " (closest)[]";
+        p.add(line).left().wrap().growX().row();
+      }
+    }
+    p.add("Movement while helping:").left().row();
+    for(var hm = 0; hm < HELP_MOVES.length; hm++){
+      (function(i){
+        btn(p, (S.helpMove == i ? "[accent]> " : "") + HELP_MOVES[i], () => {
+          S.helpMove = i;
+          Core.settings.put("mt-helpmove", String(i));
+          refresh();
+        });
+      })(hm);
+    }
+    btn(p, "Distance for beside / behind: " + S.escortDist + " tiles (tap to change)", () => { S.escortDist = ESCORT[(ESCORT.indexOf(S.escortDist) + 1) % ESCORT.length]; refresh(); });
     btn(p, "Which of their blocks first: " + (S.lifo ? "the last one they queued" : "the one they are on") + " (tap to change)", () => {
       S.lifo = !S.lifo;
       Core.settings.put("mt-lifo", S.lifo);
@@ -1914,6 +2201,7 @@ Events.on(EventType.ClientLoadEvent, e => {
     toggle(p, "Respawn at the core nearest them if they are very far", "farReset");
     toggle(p, "Don't help other Mobile Tools users (when helping anyone)", "skipModUsers");
     p.check("When helping anyone: only help trusted people (set them in the Users tab)", S.helpTrusted, mkBoolc(v => { S.helpTrusted = v; Core.settings.put("mt-helptrust", v); })).left().wrap().growX().row();
+    });
   }
 
   function tabMine(p){
@@ -1944,6 +2232,7 @@ Events.on(EventType.ClientLoadEvent, e => {
     section(p, "Health", "Flies to the nearest repair point (or your core) when health is low.");
     toggle(p, "Heal when low health", "heal");
     btn(p, "Heal below " + S.healAt + "% health (tap to change)", () => { S.healAt = HEAL_AT[(HEAL_AT.indexOf(S.healAt) + 1) % HEAL_AT.length]; refresh(); });
+    more(p, "unit", () => {
     section(p, "Speed", "Makes your unit faster. Servers may pull you back, it works best offline.");
     btn(p, "Speed: " + SPEEDS[S.speedIdx] + "x (tap to change)", () => { S.speedIdx = (S.speedIdx + 1) % SPEEDS.length; speedAt = 0; refresh(); });
     section(p, "Camera");
@@ -1956,6 +2245,7 @@ Events.on(EventType.ClientLoadEvent, e => {
     btn(p, "Respawn", () => { try{ Call.unitClear(Vars.player); }catch(err){ Vars.player.clearUnit(); } });
     toggle(p, "Let me take over (pause automation while I touch)", "manualOverride");
     btn(p, "Show / reset the quick bar", resetBar);
+    });
   }
 
   function tabStats(p){
@@ -1968,7 +2258,6 @@ Events.on(EventType.ClientLoadEvent, e => {
     })).left().row();
     p.add(String(d.p)).left().padTop(8).row();
     btn(p, "Refresh", refresh);
-    p.check("Also show it under the quick bar", S.monitor, mkBoolc(v => { S.monitor = v; Core.settings.put("mt-mon", v); })).left().row();
   }
 
   function tabSquad(p){
@@ -1987,6 +2276,7 @@ Events.on(EventType.ClientLoadEvent, e => {
     btn(p, "Send to a spot (then tap the map)", () => { sqTapMode = "move"; menu.hide(); toast("Tap where your units should go"); });
     btn(p, "Attack a target (then tap it)", () => { sqTapMode = "attack"; menu.hide(); toast("Tap the enemy to attack"); });
 
+    more(p, "squad", () => {
     section(p, "Shooting", "Your units pick the enemy closest to where you aim and attack it while you shoot.");
     p.check("Units shoot where I shoot", S.squadShoot, mkBoolc(v => { S.squadShoot = v; sqSave(); })).left().row();
 
@@ -2003,10 +2293,57 @@ Events.on(EventType.ClientLoadEvent, e => {
     section(p, "Command method");
     btn(p, "Command method: " + S.squadVia + " (tap to change)", () => { S.squadVia = S.squadVia == "game" ? "direct" : "game"; sqSave(); refresh(); });
     p.add("[lightgray]game: taps the target in the game's own Command mode. direct: sends the command packet itself.").left().wrap().growX().row();
+    });
   }
 
   function tabGuard(p){
     section(p, "Anti grief", "Warns you in chat and can rebuild what other players remove.");
+    var c = griefCounts();
+    p.add("[green]" + c.built + " built[]  [yellow]" + c.planned + " in planner[]  [scarlet]" + c.missing + " missing[]").left().wrap().growX().row();
+    btn(p, "Add all " + c.missing + " missing to build planner", () => {
+      toast("Added " + queueRebuild(removed.slice()) + " to build planner");
+      refresh();
+    });
+    if(c.planned > 0) btn(p, "Take the " + c.planned + " back out of the planner", () => { cancelRebuild(); refresh(); });
+    var byPlayer = {};
+    for(var k = 0; k < removed.length; k++){
+      var rr = removed[k];
+      if(rr.done || rr.planned) continue;
+      if(byPlayer[rr.pid] == null) byPlayer[rr.pid] = {name: rr.name, list: []};
+      byPlayer[rr.pid].list.push(rr);
+    }
+    for(var key in byPlayer){
+      (function(g){
+        btn(p, "Add " + g.list.length + " missing from " + g.name, () => {
+          toast("Added " + queueRebuild(g.list.slice()) + " to build planner");
+          refresh();
+        });
+      })(byPlayer[key]);
+    }
+    if(removed.length > 0){
+      btn(p, "Refresh status", () => refresh());
+      btn(p, "Clear built blocks from the list", () => { checkRemoved(); removed = removed.filter(r => !r.done); refresh(); });
+      for(var m = removed.length - 1; m >= Math.max(0, removed.length - 15); m--){
+        var it = removed[m];
+        var st = it.done ? "[green]Built[]" : it.planned ? "[yellow]Planned[]" : "[scarlet]Missing[]";
+        p.add(st + " " + it.block.localizedName + " @" + it.x + "," + it.y + " (" + it.name + ")").left().wrap().growX().row();
+      }
+    }
+    var open = cuts.filter(c => stillCut(c));
+    if(open.length > 0){
+      btn(p, "Reconnect " + open.length + " cut power link(s)", () => { relink = open.slice(); toast("Reconnecting " + relink.length); });
+      for(var q = open.length - 1; q >= Math.max(0, open.length - 10); q--)
+        p.add("[orange]Cut[] node @" + open[q].x + "," + open[q].y + " (" + open[q].name + ")").left().wrap().growX().row();
+    }
+    for(var dn = 0; dn < dangers.length; dn++){
+      (function(d){
+        btn(p, "[scarlet]" + d.msg + "[] (tap to look)", () => { menu.hide(); goToSpot({x: d.x, y: d.y}); });
+      })(dangers[dn]);
+    }
+    if(griefLog.length == 0) p.add("No warnings yet").left().row();
+    for(var j = 0; j < griefLog.length; j++) p.add(griefLog[j]).left().wrap().growX().row();
+    more(p, "guard", () => {
+    toggle(p, "Danger warnings (reactor near core or overheating)", "danger");
     toggle(p, "Warn on mass deconstruction (in chat)", "grief");
     var gl = GRIEF_LEVELS[S.griefLevel];
     btn(p, "Sensitivity: " + gl[2] + " (" + gl[0] + " blocks in " + (gl[1] / 1000) + "s) - tap to change", () => {
@@ -2017,33 +2354,15 @@ Events.on(EventType.ClientLoadEvent, e => {
     toggle(p, "Also post warnings in public chat", "griefPublic");
     toggle(p, "Auto-rebuild what watched players remove", "griefRebuild");
     toggle(p, "...and rebuild what ANY other player removes", "griefAll");
-    btn(p, "Choose player to rebuild for", openRebuildPicker);
+    btn(p, "Watch a player (auto-rebuild what they remove from now on)", openRebuildPicker);
     for(var wk in flagged){
       (function(pid){
         btn(p, "Watching: " + flagged[pid] + " (tap to stop)", () => { delete flagged[pid]; refresh(); });
       })(wk);
     }
-    btn(p, "Rebuild everything others removed (" + removed.length + ")", () => {
-      if(alive()) toast("Queued " + queueRebuild(removed.slice()) + " rebuilds");
-      refresh();
+    toggle(p, "Show boxes on map (red missing, yellow planned, green built)", "griefMarks");
+    toggle(p, "Warn when someone disconnects a power node", "griefLinks");
     });
-    var byPlayer = {};
-    for(var k = 0; k < removed.length; k++){
-      var rr = removed[k];
-      if(byPlayer[rr.pid] == null) byPlayer[rr.pid] = {name: rr.name, list: []};
-      byPlayer[rr.pid].list.push(rr);
-    }
-    for(var key in byPlayer){
-      (function(g, pid){
-        btn(p, "Rebuild " + g.list.length + " removed by " + g.name + " + watch them", () => {
-          flagged[pid] = g.name;
-          if(alive()) toast("Queued " + queueRebuild(g.list.slice()) + " rebuilds");
-          refresh();
-        });
-      })(byPlayer[key], key);
-    }
-    if(griefLog.length == 0) p.add("No warnings yet").left().row();
-    for(var j = 0; j < griefLog.length; j++) p.add(griefLog[j]).left().wrap().growX().row();
   }
 
   function tabView(p){
@@ -2146,7 +2465,20 @@ Events.on(EventType.ClientLoadEvent, e => {
     if(OWNER_BUILD) p.check("I own this mod (other Mobile Tools users see an owner badge next to my name)", S.owner, mkBoolc(v => { S.owner = v; Core.settings.put("mt-owner", v); applyNameMark(); pingDue = Time.millis() + 500; refresh(); })).left().wrap().growX().row();
   }
 
-  var TABS = [["Help", tabHelp], ["Mine", tabMine], ["Build", tabBuild], ["Unit", tabUnit], ["Guard", tabGuard], ["View", tabView], ["Stats", tabStats], ["Squad", tabSquad], ["Users", tabUsers]];
+  // a whole group folded behind one button
+  function group(p, id, label, fill){
+    btn(p, label + (advOpen[id] ? " (hide)" : " >"), () => { advOpen[id] = !advOpen[id]; refresh(); });
+    if(advOpen[id]) fill(p);
+  }
+  function tabWork(p){ tabBuild(p); tabMine(p); }
+  function tabMyUnits(p){ tabUnit(p); group(p, "g-squad", "Command my other units", tabSquad); }
+  function tabMore(p){
+    tabView(p);
+    group(p, "g-stats", "Core items and power", tabStats);
+    group(p, "g-users", "Trusted people and mod users", tabUsers);
+  }
+
+  var TABS = [["Help", tabHelp], ["Work", tabWork], ["Unit", tabMyUnits], ["Guard", tabGuard], ["More", tabMore]];
 
   function refresh(){
     menu.cont.clear();
