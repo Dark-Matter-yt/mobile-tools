@@ -21,7 +21,7 @@ var S = {
   // unit
   heal: false, healAt: 35, goCore: false, camFollow: false, speedIdx: 0, wantUnit: "", manualOverride: false,
   // anti grief
-  grief: true, griefPublic: false, griefRebuild: false, griefAll: false, griefLevel: 1, griefMarks: true, griefLinks: true, danger: true, helpMove: 0,
+  grief: true, griefPublic: false, griefRebuild: false, griefAll: false, griefLevel: 1, griefMarks: true, griefLinks: true, danger: true, helpMove: 0, helpSpin: 85, helpTravel: 100,
   // squad (your own units)
   squadMode: "follow", squadForm: "circle", squadSpacing: 3, squadDist: 5, squadRadius: 25, squadShoot: false, squadVia: "game", squadOrbitR: 8, squadOrbitSpeed: 60, squadOrbitDir: 1,
   // misc
@@ -190,10 +190,10 @@ function applySpeed(){
 }
 
 // ---------- movement ----------
-function moveToward(u, x, y, stop){
+function moveToward(u, x, y, stop, mul){
   var d = Mathf.dst(u.x, u.y, x, y);
   if(d <= stop) return true;
-  Tmp.v1.set(x, y).sub(u.x, u.y).setLength(u.speed() * Mathf.clamp((d - stop) / 40, 0.15, 1));
+  Tmp.v1.set(x, y).sub(u.x, u.y).setLength(u.speed() * (mul || 1) * Mathf.clamp((d - stop) / 40, 0.15, 1));
   u.movePref(Tmp.v1);
   u.lookAt(x, y);
   return false;
@@ -210,13 +210,13 @@ function driveVel(u, vx, vy, faceX, faceY){
 }
 
 // smooth circle around a point (works at any speed, no square corners)
-function orbit(u, t, rt){
+function orbit(u, t, rt, spin){
   if(!u.type.flying){ moveToward(u, t.x, t.y, 60); return; }
   var r = (rt || S.orbit) * 8;
   var dx = u.x - t.x, dy = u.y - t.y;
   var d = Math.sqrt(dx * dx + dy * dy);
   if(d < 1){ dx = 1; dy = 0; d = 1; }
-  var sp = Math.min(u.speed() * 0.85, 6);
+  var sp = spin ? u.speed() * spin : Math.min(u.speed() * 0.85, 6);
   var rad = Mathf.clamp((r - d) * 0.25, -sp, sp);
   var tvx = t.vel ? t.vel.x : 0, tvy = t.vel ? t.vel.y : 0;
   driveVel(u, -dy / d * sp + dx / d * rad + tvx, dx / d * sp + dy / d * rad + tvy, t.x, t.y);
@@ -233,7 +233,7 @@ function escort(u, t){
 // fly a square, triangle or figure eight around the player
 function shapeMove(u, t){
   if(!u.type.flying){ moveToward(u, t.x, t.y, 60); return; }
-  var r = S.orbit * 8, sp = Math.min(u.speed() * 0.7, 5);
+  var r = S.orbit * 8, sp = u.speed() * S.helpSpin / 100;
   shapeDist += sp * Time.delta;
   var x, y;
   if(S.helpMove == 6){
@@ -267,7 +267,11 @@ function coreNear(x, y){
 
 // how the unit moves around the player it is helping
 function helpMove(u, t){
-  if(S.helpMove == 0){ orbit(u, t); return; }
+  var travel = S.helpTravel / 100;
+  // still on the way to them: fly there at the travel speed, then start the pattern
+  var ring = (S.helpMove == 0 || S.helpMove >= 4 ? S.orbit : S.escortDist) * 8;
+  if(S.helpMove != 3 && Mathf.dst(u.x, u.y, t.x, t.y) > ring * 1.5 + 80){ moveToward(u, t.x, t.y, ring, travel); return; }
+  if(S.helpMove == 0){ orbit(u, t, 0, S.helpSpin / 100); return; }
   if(S.helpMove == 1){ escort(u, t); return; }
   if(S.helpMove == 2){
     Tmp.v2.trns(t.rotation + 180, S.escortDist * 8).add(t.x, t.y);
@@ -277,7 +281,7 @@ function helpMove(u, t){
   }
   if(S.helpMove >= 4){ shapeMove(u, t); return; }
   // stay still, only moving once they are far off
-  if(moveToward(u, t.x, t.y, Vars.buildingRange - 60)) u.vel.setZero();
+  if(moveToward(u, t.x, t.y, Vars.buildingRange - 60, travel)) u.vel.setZero();
 }
 
 // ---------- help builders ----------
@@ -382,8 +386,14 @@ function assistTick(u, core){
     var dp = Mathf.dst(u.x, u.y, px, py);
     if(assistHold){ if(dp > br + 40) assistHold = false; }
     else if(dp < br) assistHold = true;
-    if(assistHold){ u.vel.setZero(); return true; }
-    moveToward(u, px, py, br - 30);
+    if(assistHold){
+      if(S.helpMove == 3){ u.vel.setZero(); return true; }
+      // keep circling the block, small enough to stay in build range
+      var rt = Math.max(2, Math.min(S.orbit, Math.floor((br - 24) / 8)));
+      orbit(u, {x: px, y: py}, rt, S.helpSpin / 100);
+      return true;
+    }
+    moveToward(u, px, py, br - 30, S.helpTravel / 100);
     return true;
   }
   assistHold = false;
@@ -394,7 +404,7 @@ function assistTick(u, core){
     return true;
   }
   // helping anyone: stay put for a few seconds when they pause, instead of rushing off to mine
-  if(now2 - lastBuildSeen < 2500){ assistInfo = "waiting"; u.vel.setZero(); return true; }
+  if(now2 - lastBuildSeen < 2500){ assistInfo = "waiting"; if(S.helpMove == 3) u.vel.setZero(); else helpMove(u, tu); return true; }
   dropCopied(u);
   return false;
 }
@@ -773,7 +783,9 @@ function mineTick(u, core){
     u.mineTile = null;
     var held = u.stack.item;
     if(upd) mineInfo = "deliver " + (held != null ? held.name : "?") + " " + u.stack.amount + "/" + cap;
-    if(u.within(core, 20)){
+    // drop off from as far away as the game allows (small margin for lag)
+    var dropRange = Vars.itemTransferRange - 16;
+    if(u.within(core, dropRange)){
       if(fullSince == 0) fullSince = now;
       if(upd) mineInfo += " core " + (held != null ? core.items.get(held) : 0) + "/" + core.storageCapacity;
       if(now - lastTransfer > 300){
@@ -793,7 +805,7 @@ function mineTick(u, core){
       }
     }else{
       fullSince = 0;
-      moveToward(u, core.x, core.y, 16);
+      moveToward(u, core.x, core.y, dropRange - 4);
     }
     return true;
   }
@@ -1188,8 +1200,34 @@ function sqNum(str, i){ // optional '-', then 1-4 digits -> [value, endIndex, di
 function skipSp(str, i){ while(i < str.length && str.charAt(i) == " ") i++; return i; }
 function isDig(c){ return c >= 48 && c <= 57; }
 
+// the sender from a chat line like "[name]: message" or "<T> name: message"
+// no regular expressions here: Rhino's regex engine crashes on some Android devices
+function spotWho(text){
+  var i = text.indexOf(": ");
+  if(i < 1) return "";
+  var who = text.substring(0, i).trim();
+  if(who.charAt(0) == "<"){
+    var end = who.indexOf(">");
+    if(end > 0 && end <= 4) who = who.substring(end + 1).trim();
+  }
+  while(who.length > 0 && "[< ".indexOf(who.charAt(0)) >= 0) who = who.substring(1);
+  while(who.length > 0 && "]> ".indexOf(who.charAt(who.length - 1)) >= 0) who = who.substring(0, who.length - 1);
+  return who.length <= 40 ? who : "";
+}
+
+// drops hidden name tags and other characters that draw as blank gaps
+function stripHidden(str){
+  var out = "";
+  for(var i = 0; i < str.length; i++){
+    var c = str.charCodeAt(i);
+    if(c == 0xad || c == 0xfeff || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x2064)) continue;
+    out += str.charAt(i);
+  }
+  return out;
+}
+
 function addSpots(line){
-  var raw = String(Strings.stripColors(line));
+  var raw = stripHidden(String(Strings.stripColors(line)));
   var plain = "", prevSp = false;
   for(var q = 0; q < raw.length; q++){
     var ch = raw.charAt(q);
@@ -1252,7 +1290,7 @@ function addSpots(line){
   for(var n = 0; n < found.length; n++){
     var f = found[n];
     if(chatSpots.length > 0 && chatSpots[0].x == f[0] && chatSpots[0].y == f[1] && now - chatSpots[0].t < 10000) continue;
-    chatSpots.unshift({x: f[0], y: f[1], text: plain.substring(0, 60), t: now});
+    chatSpots.unshift({x: f[0], y: f[1], text: plain.substring(0, 60), who: spotWho(plain), t: now});
     if(chatSpots.length > 8) chatSpots.pop();
   }
 }
@@ -1282,19 +1320,34 @@ function goToSpot(sp){
     return;
   }
   // default: look at the spot with the camera, the unit stays where it is
+  camId = -1;
   viewPos = {x: sp.x * 8, y: sp.y * 8};
   viewCX = Core.camera.position.x; viewCY = Core.camera.position.y;
   viewTouch = false;
   coordMark = {x: viewPos.x, y: viewPos.y, until: Time.millis() + 45000};
   toast("Looking at " + sp.x + "," + sp.y + " (drag the map or tap the button to go back)");
 }
+var camId = -1; // player the camera is following
+function watchPlayer(p){
+  gotoPos = null; coordMark = null; viewTouch = false;
+  camId = p.id;
+  viewPos = {x: p.unit().x, y: p.unit().y};
+  viewCX = Core.camera.position.x; viewCY = Core.camera.position.y;
+  toast("Camera following " + dname(p) + " (drag the map to stop)");
+}
 function viewBack(){
-  viewPos = null; coordMark = null; viewTouch = false;
+  camId = -1; viewPos = null; coordMark = null; viewTouch = false;
   try{ Vars.control.input.panning = false; }catch(err){} // desktop: let the camera follow the unit again
 }
 // glide the camera to the spot; dragging the map hands the camera back
 function viewTick(){
   if(viewPos == null) return;
+  if(camId != -1){
+    var cp = Groups.player.getByID(camId);
+    if(cp == null){ viewBack(); return; }
+    // while they are dead the camera waits where they were
+    if(!cp.dead()){ viewPos.x = cp.unit().x; viewPos.y = cp.unit().y; }
+  }
   if(Core.input.isTouched()){
     var onUi = false;
     try{ onUi = Core.scene.hasMouse(); }catch(err){}
@@ -1303,8 +1356,9 @@ function viewTick(){
       else if(Math.abs(Core.input.mouseX() - viewTX) + Math.abs(Core.input.mouseY() - viewTY) > 25){ viewBack(); return; }
     }
   }else viewTouch = false;
-  viewCX += (viewPos.x - viewCX) * 0.3;
-  viewCY += (viewPos.y - viewCY) * 0.3;
+  var glide = camId != -1 ? 1 : 0.3;
+  viewCX += (viewPos.x - viewCX) * glide;
+  viewCY += (viewPos.y - viewCY) * glide;
   viewVec.set(viewCX, viewCY);
   // the game's own function: moves the camera and stops it snapping back to the unit
   try{ Vars.control.input.panCamera(viewVec); }catch(err){ Core.camera.position.set(viewCX, viewCY); }
@@ -1840,7 +1894,26 @@ Events.on(EventType.ClientLoadEvent, e => {
   unitPicker.addCloseButton();
   var rebuildPicker = new BaseDialog("Rebuild blocks removed by...");
   rebuildPicker.addCloseButton();
-  var spotsDlg = new BaseDialog("Chat coordinates");
+  var watchDlg = new BaseDialog("Follow a player");
+  watchDlg.addCloseButton();
+  function openWatch(){
+    watchDlg.cont.clear();
+    watchDlg.cont.pane(mkCons(p => {
+      if(camId != -1) btn(p, "Stop following", () => { viewBack(); watchDlg.hide(); });
+      var any = false;
+      Groups.player.each(mkCons(o => {
+        if(o == Vars.player) return;
+        any = true;
+        btn(p, (camId == o.id ? "[accent]> " : "") + dname(o) + (o.dead() ? " [lightgray](respawning)" : ""), () => {
+          if(o.dead()){ toast(dname(o) + " has no unit yet"); return; }
+          watchPlayer(o); watchDlg.hide();
+        });
+      }));
+      if(!any) p.add("[lightgray]No other players here.").left().row();
+    })).width(360).grow();
+    watchDlg.show();
+  }
+  var spotsDlg = new BaseDialog("Cords In chat");
   spotsDlg.addCloseButton();
 
   var TOGST = null;
@@ -1917,19 +1990,21 @@ Events.on(EventType.ClientLoadEvent, e => {
     spotBtn = null; lastSpotTxt = "";
     try{ if(BARBG != null) holder.background(BARBG); }catch(err){}
     if(S.barMin){
-      barButton(holder, null, "+", () => { S.barMin = false; Core.settings.put("mt-min", false); Core.app.post(mkRun(() => buildBar())); });
-      smallLabel(holder.label(mkProv(() => statusText())).left().padLeft(4).width(220).wrap());
+      barButton(holder, null, "MT", () => { S.barMin = false; Core.settings.put("mt-min", false); Core.app.post(mkRun(() => buildBar())); });
     }else{
-      barButton(holder, "menu", "MT", () => { refresh(); menu.show(); });
-      barToggle(holder, "players", "Help", "assist");
-      barToggle(holder, "pick", "Mine", "mine");
-      barToggle(holder, ["wrench", "hammer", "tools", "pencil"], "Plan", "buildNav");
-      barToggle(holder, "refresh", "Rebuild", "rebuild");
-      barToggle(holder, "add", "Heal", "heal");
-      barToggle(holder, "eye", "Me", "camFollow");
-      barToggle(holder, "chartBar", "Stats", "monitor");
-      barButton(holder, "cancel", "Stop", () => { S.assist = false; S.mine = false; S.rebuild = false; S.goCore = false; S.heal = false; gotoPos = null; viewBack(); cancelRebuild(); });
-      barButton(holder, null, "-", () => { S.barMin = true; Core.settings.put("mt-min", true); Core.app.post(mkRun(() => buildBar())); });
+      var icons = new Packages.arc.scene.ui.layout.Table();
+      holder.add(icons).colspan(10).left();
+      barButton(icons, "menu", "MT", () => { refresh(); menu.show(); });
+      barToggle(icons, "players", "Help", "assist");
+      barToggle(icons, "pick", "Mine", "mine");
+      barToggle(icons, ["wrench", "hammer", "tools", "pencil"], "Plan", "buildNav");
+      barToggle(icons, "refresh", "Rebuild", "rebuild");
+      barToggle(icons, "add", "Heal", "heal");
+      barToggle(icons, "eye", "Me", "camFollow");
+      barButton(icons, "zoom", "Watch", openWatch);
+      barToggle(icons, "chartBar", "Stats", "monitor");
+      barButton(icons, "cancel", "Stop", () => { S.assist = false; S.mine = false; S.rebuild = false; S.goCore = false; S.heal = false; gotoPos = null; viewBack(); cancelRebuild(); });
+      barButton(icons, null, "-", () => { S.barMin = true; Core.settings.put("mt-min", true); Core.app.post(mkRun(() => buildBar())); });
       holder.row();
       smallLabel(holder.label(mkProv(() => statusText())).colspan(10).left().width(340).wrap());
       holder.row();
@@ -1943,7 +2018,7 @@ Events.on(EventType.ClientLoadEvent, e => {
         try{ monL.setFontScale(0.8); monR.setFontScale(0.8); monP.setFontScale(0.8); }catch(err){}
       }
       holder.row();
-      spotBtn = holder.button("[lightgray]chat spots", mkRun(() => { if(!barDrag.moved) spotClick(); })).colspan(10).left().height(30).get();
+      spotBtn = holder.button("[lightgray]Cords In chat", mkRun(() => { if(!barDrag.moved) spotClick(); })).colspan(10).left().height(30).get();
       try{ spotBtn.getLabel().setFontScale(0.7); }catch(err){}
     }
     holder.pack();
@@ -2097,7 +2172,7 @@ Events.on(EventType.ClientLoadEvent, e => {
       if(chatSpots.length == 0) p.add("[lightgray]No coordinates seen in chat yet (like 100,169).").left().wrap().growX().row();
       for(var i = 0; i < chatSpots.length; i++){
         (function(sp){
-          btn(p, "> " + sp.x + "," + sp.y + "   [lightgray]" + sp.text.substring(0, 40), () => { goToSpot(sp); spotsDlg.hide(); });
+          btn(p, "> " + sp.x + "," + sp.y + "   [lightgray]" + (sp.who || "Alert"), () => { goToSpot(sp); spotsDlg.hide(); });
         })(chatSpots[i]);
       }
     })).grow();
@@ -2191,7 +2266,10 @@ Events.on(EventType.ClientLoadEvent, e => {
         });
       })(hm);
     }
-    btn(p, "Distance for beside / behind: " + S.escortDist + " tiles (tap to change)", () => { S.escortDist = ESCORT[(ESCORT.indexOf(S.escortDist) + 1) % ESCORT.length]; refresh(); });
+    slide(p, "Circle / shape speed (% of unit speed)", "helpSpin", 10, 100, 5);
+    slide(p, "Speed going to them (% of unit speed)", "helpTravel", 20, 100, 5);
+    slide(p, "Circle / shape radius (tiles)", "orbit", 3, 30, 1);
+    slide(p, "Distance beside / behind (tiles)", "escortDist", 3, 20, 1);
     btn(p, "Which of their blocks first: " + (S.lifo ? "the last one they queued" : "the one they are on") + " (tap to change)", () => {
       S.lifo = !S.lifo;
       Core.settings.put("mt-lifo", S.lifo);
@@ -2241,7 +2319,7 @@ Events.on(EventType.ClientLoadEvent, e => {
     section(p, "Unit");
     btn(p, "Auto-switch unit: " + (S.wantUnit == "" ? "off" : S.wantUnit) + " (tap to change)", openUnitPicker);
     btn(p, "Fly to closest core", () => { S.goCore = true; });
-    btn(p, "Chat coordinates...", openSpots);
+    btn(p, "Cords In chat...", openSpots);
     btn(p, "Respawn", () => { try{ Call.unitClear(Vars.player); }catch(err){ Vars.player.clearUnit(); } });
     toggle(p, "Let me take over (pause automation while I touch)", "manualOverride");
     btn(p, "Show / reset the quick bar", resetBar);
@@ -2523,8 +2601,8 @@ Events.on(EventType.ClientLoadEvent, e => {
         var stxt;
         if(gotoPos != null) stxt = "[accent]going there... tap to stop";
         else if(viewPos != null) stxt = "[accent]looking there... tap to go back";
-        else if(sp0 != null && nowS - sp0.t < 60000) stxt = "[accent]> go to " + sp0.x + "," + sp0.y + "  [lightgray]" + sp0.text.substring(0, 24);
-        else stxt = "[lightgray]chat spots" + (chatSpots.length > 0 ? " (" + chatSpots.length + ")" : "");
+        else if(sp0 != null && nowS - sp0.t < 60000) stxt = "[accent]> go to " + sp0.x + "," + sp0.y;
+        else stxt = "[lightgray]Cords In chat" + (chatSpots.length > 0 ? " (" + chatSpots.length + ")" : "");
         if(stxt != lastSpotTxt){ lastSpotTxt = stxt; spotBtn.setText(stxt); }
       }
     }
