@@ -15,13 +15,13 @@ var S = {
   // help builders
   assist: false, targetId: -1, circle: true, orbit: 6, copyShoot: true, farReset: true, farTiles: 100, skipModUsers: true,
   // mining
-  mine: false, mineMaxTiles: 70, helpTiles: 70, mineMatch: true, mineCircle: true, mineOrbit: 3, mineIdx: 0,
+  mine: false, mineMaxTiles: 70, helpTiles: 70, mineMatch: true, mineCircle: true, mineOrbit: 3, mineSpin: 85, mineTravel: 100, mineIdx: 0,
   // building
   rebuild: false, buildNav: true, lifo: false,
   // unit
   heal: false, healAt: 35, goCore: false, camFollow: false, speedIdx: 0, wantUnit: "", manualOverride: false,
   // anti grief
-  grief: true, griefPublic: false, griefRebuild: false, griefAll: false, griefLevel: 1, griefMarks: true, griefLinks: true, danger: true, helpMove: 0, helpSpin: 85, helpTravel: 100,
+  grief: true, griefPublic: false, griefRebuild: false, griefAll: false, griefLevel: 1, griefMarks: true, griefLinks: true, ohno: false, ohnoCmd: "/ohno", ohnoGap: 0.5, vkAuto: false, vkMin: 8, griefConfig: true, danger: true, helpMove: 0, helpSpin: 85, helpTravel: 100,
   // squad (your own units)
   squadMode: "follow", squadForm: "circle", squadSpacing: 3, squadDist: 5, squadRadius: 25, squadShoot: false, squadVia: "game", squadOrbitR: 8, squadOrbitSpeed: 60, squadOrbitDir: 1,
   // misc
@@ -193,6 +193,12 @@ function applySpeed(){
 function moveToward(u, x, y, stop, mul){
   var d = Mathf.dst(u.x, u.y, x, y);
   if(d <= stop) return true;
+  // with a travel speed set, fliers get that speed right away; movePref eases up to it and short trips never get there
+  if(mul && u.type.flying){
+    Tmp.v1.set(x, y).sub(u.x, u.y).setLength(u.speed() * mul * Mathf.clamp((d - stop) / 16, 0.25, 1));
+    driveVel(u, Tmp.v1.x, Tmp.v1.y, x, y);
+    return false;
+  }
   Tmp.v1.set(x, y).sub(u.x, u.y).setLength(u.speed() * (mul || 1) * Mathf.clamp((d - stop) / 40, 0.15, 1));
   u.movePref(Tmp.v1);
   u.lookAt(x, y);
@@ -270,7 +276,7 @@ function helpMove(u, t){
   var travel = S.helpTravel / 100;
   // still on the way to them: fly there at the travel speed, then start the pattern
   var ring = (S.helpMove == 0 || S.helpMove >= 4 ? S.orbit : S.escortDist) * 8;
-  if(S.helpMove != 3 && Mathf.dst(u.x, u.y, t.x, t.y) > ring * 1.5 + 80){ moveToward(u, t.x, t.y, ring, travel); return; }
+  if(S.helpMove != 3 && Mathf.dst(u.x, u.y, t.x, t.y) > ring + 40){ moveToward(u, t.x, t.y, ring, travel); return; }
   if(S.helpMove == 0){ orbit(u, t, 0, S.helpSpin / 100); return; }
   if(S.helpMove == 1){ escort(u, t); return; }
   if(S.helpMove == 2){
@@ -554,7 +560,7 @@ function queueRebuild(list, auto){
     u.addBuild(new BuildPlan(r.x, r.y, r.rot, r.block, r.cfg));
     r.sent = true; r.planned = true; n++;
   }
-  if(n > 0){ griefPlanned += n; u.updateBuilding = true; ourPlan = null; plannerSkipUntil = 0; }
+  if(n > 0){ griefPlanned += n; u.updateBuilding = true; ourPlan = null; plannerSkipUntil = 0; vkCheck(); }
   return n;
 }
 
@@ -768,7 +774,9 @@ function minableNow(){
   return out.length ? out.join(", ") : "nothing on this map";
 }
 
+var lastMineMax = 0;
 function mineTick(u, core){
+  if(lastMineMax != S.mineMaxTiles){ lastMineMax = S.mineMaxTiles; nearCache = {}; oreTile = null; oreRetryAt = 0; curItemAt = 0; }
   if(core == null || u.type.mineTier < 0) return false;
   var item = pickItem(u, core);
   if(item == null) return false;
@@ -805,7 +813,7 @@ function mineTick(u, core){
       }
     }else{
       fullSince = 0;
-      moveToward(u, core.x, core.y, dropRange - 4);
+      moveToward(u, core.x, core.y, dropRange - 4, S.mineTravel / 100);
     }
     return true;
   }
@@ -844,7 +852,7 @@ function mineTick(u, core){
       if(upd) mineInfo = item.name + " mining (direct to core)";
     }else{
       u.mineTile = null;
-      moveToward(u, sx, sy, 8);
+      moveToward(u, sx, sy, 8, S.mineTravel / 100);
       if(upd) mineInfo = item.name + " going";
     }
     return true;
@@ -854,10 +862,10 @@ function mineTick(u, core){
   if(upd) mineInfo = item.name + " " + u.stack.amount + "/" + cap + (inRange ? " mining " : " going ") + Math.round(Mathf.dst(u.x, u.y, ox, oy) / 8) + "t";
   if(inRange){
     u.mineTile = oreTile;
-    if(S.mineCircle && u.type.flying) orbit(u, {x: ox, y: oy}, S.mineOrbit);
+    if(S.mineCircle && u.type.flying) orbit(u, {x: ox, y: oy}, S.mineOrbit, S.mineSpin / 100);
   }else{
     u.mineTile = null;
-    moveToward(u, ox, oy, range - 30);
+    moveToward(u, ox, oy, range - 30, S.mineTravel / 100);
   }
   return true;
 }
@@ -1399,9 +1407,9 @@ function runBrain(u, core){
     return true;
   }
   if(S.heal && healTick(u, core)){ u.mineTile = null; mineInfo = ""; return true; }
-  if(S.assist && griefPlanned == 0 && assistTick(u, core)){ u.mineTile = null; mineInfo = ""; return true; }
+  if(S.assist && griefPlanned == 0 && delJobs.length == 0 && assistTick(u, core)){ u.mineTile = null; mineInfo = ""; return true; }
   if(S.rebuild && rebuildTick(u)){ u.mineTile = null; mineInfo = ""; return true; }
-  if((S.buildNav || griefPlanned > 0) && plannerTick(u)){ u.mineTile = null; mineInfo = ""; return true; }
+  if((S.buildNav || griefPlanned > 0 || delJobs.length > 0) && plannerTick(u)){ u.mineTile = null; mineInfo = ""; return true; }
   if(S.mine) return mineTick(u, core);
   return false;
 }
@@ -1414,6 +1422,9 @@ function modUpdate(){
     try{ detectTick(); }catch(err){}
     try{ saveTick(); }catch(err){}
     try{ dangerTick(); }catch(err){}
+    try{ delTick(); }catch(err){ Log.err(err); delJobs = []; }
+    try{ ohnoTick(); }catch(err){ Log.err(err); S.ohno = false; }
+    try{ cfgTick(); }catch(err){ Log.err(err); cfgFix = []; }
     try{ cutTick(); }catch(err){ Log.err(err); relink = []; }
     if(Time.millis() - griefCheckAt > 500){ griefCheckAt = Time.millis(); try{ checkRemoved(); }catch(err){ Log.err(err); } }
     try{ coordTick(); }catch(err){}
@@ -1680,6 +1691,7 @@ Events.on(EventType.WorldLoadEvent, e => {
   if(S.announce) pingDue = Time.millis() + 6000;
   sqClear(); sqTapMode = null;
   chatSpots = []; lastTopLine = ""; gotoPos = null; lastTexts = {}; viewBack(); griefPlanned = 0; dangers = []; dangerSeen = {}; cuts = []; cutNews = {}; relink = [];
+  vkDone = {}; delFrom = {}; delJobs = []; S.ohno = false; cfgKnown = {}; cfgChanges = {}; cfgNews = {}; cfgFix = []; cfgScan = 0;
   S.goCore = false;
 });
 
@@ -1730,7 +1742,7 @@ function cutTick(){
 
 // ---------- remember settings between restarts ----------
 // automation that moves your unit is left out on purpose, so nothing starts by itself
-var NOSAVE = {assist: 1, mine: 1, goCore: 1, targetId: 1, tab: 1, wantUnit: 1, squadMode: 1, owner: 1};
+var NOSAVE = {ohno: 1, assist: 1, mine: 1, goCore: 1, targetId: 1, tab: 1, wantUnit: 1, squadMode: 1, owner: 1};
 var lastSaved = "", saveAt = 0;
 function settingsText(){
   var o = {};
@@ -1786,6 +1798,177 @@ function dangerTick(){
     var b = list.get(i);
     if(b.heat > 0.2) dangerWarn("hot" + b.tileX() + "," + b.tileY(), "Reactor overheating @" + b.tileX() + "," + b.tileY(), b.tileX(), b.tileY());
   }
+}
+
+// ---------- changed block settings ----------
+// the game only reports a setting after it changed, so remember what each one was beforehand
+var cfgKnown = {}, cfgChanges = {}, cfgNews = {}, cfgFix = [], cfgFixAt = 0, cfgScan = 0;
+// work out each block type once; asking Java about every building every frame is slow
+var cfgKind = {}; // block id: 0 no setting, 1 setting, 2 link
+function kindOf(k){
+  var id = k.id, t = cfgKind[id];
+  if(t === undefined){
+    var w = Packages.mindustry.world.blocks;
+    t = (k instanceof w.distribution.ItemBridge || k instanceof w.distribution.MassDriver) ? 2 :
+      (k instanceof w.distribution.Sorter || k instanceof w.distribution.DirectionalUnloader ||
+       k instanceof w.distribution.DuctRouter || k instanceof w.storage.Unloader) ? 1 : 0;
+    cfgKind[id] = t;
+  }
+  return t;
+}
+function usesLink(b){ return kindOf(b.block) == 2; }
+function hasSetting(b){ return kindOf(b.block) != 0; }
+function settingOf(b){ return usesLink(b) ? Number(b.link) : b.config(); }
+function sameSetting(a, b){ return String(a) == String(b); }
+
+function cfgStill(c){
+  var b = Vars.world.build(c.x, c.y);
+  return b != null && b.block == c.block && !sameSetting(settingOf(b), c.old);
+}
+
+Events.on(EventType.ConfigEvent, e => {
+  try{
+    var b = e.tile;
+    if(b == null || b.team != Vars.player.team() || !hasSetting(b)) return;
+    var pos = b.pos(), known = cfgKnown[pos], val = settingOf(b);
+    cfgKnown[pos] = {block: b.block, val: val};
+    var pl = e.player;
+    if(pl == null || pl == Vars.player || isTrusted(pl)) return;
+    var c = cfgChanges[pos];
+    if(c != null && c.block == b.block){ if(sameSetting(val, c.old)) delete cfgChanges[pos]; else c.name = dname(pl); return; }
+    // setting something that was empty is normal building, not a change
+    if(known == null || known.block != b.block || sameSetting(known.val, val) || known.val == null || known.val === -1) return;
+    cfgChanges[pos] = {x: b.tileX(), y: b.tileY(), block: b.block, old: known.val, name: dname(pl)};
+    if(S.griefConfig){
+      var n = cfgNews[pl.id];
+      if(n == null) n = cfgNews[pl.id] = {count: 0, name: dname(pl)};
+      n.count++; n.x = b.tileX(); n.y = b.tileY(); n.at = Time.millis();
+    }
+  }catch(err){ Log.err(err); }
+});
+
+function cfgTick(){
+  var now = Time.millis();
+  // a few hundred buildings per frame so big bases don't lag
+  var all = Vars.player.team().data().buildings;
+  var steps = S.griefConfig ? Math.min(40, all.size) : 0;
+  for(var i = 0; i < steps; i++){
+    if(cfgScan >= all.size) cfgScan = 0;
+    var b = all.get(cfgScan++);
+    if(!hasSetting(b)) continue;
+    var pos = b.pos(), k = cfgKnown[pos];
+    if(k == null || k.block != b.block) cfgKnown[pos] = {block: b.block, val: settingOf(b)};
+  }
+  for(var id in cfgNews){
+    var n = cfgNews[id];
+    if(now - n.at < 1500) continue;
+    delete cfgNews[id];
+    var msg = n.name + ": changed " + n.count + " block setting(s) @" + n.x + "," + n.y;
+    griefLog.unshift(msg);
+    if(griefLog.length > 12) griefLog.pop();
+    chatAlert(msg);
+    addSpots(msg);
+  }
+  if(cfgFix.length > 0 && now - cfgFixAt > 250){
+    cfgFixAt = now;
+    var c = cfgFix.shift();
+    if(cfgStill(c)) Vars.world.build(c.x, c.y).configure(typeof c.old == "number" ? new java.lang.Integer(c.old) : c.old);
+  }
+}
+
+// ---------- what the missing blocks cost ----------
+function rebuildCost(){
+  checkRemoved();
+  var need = {}, list = [];
+  for(var i = 0; i < removed.length; i++){
+    if(removed[i].done) continue;
+    var req = removed[i].block.requirements;
+    for(var k = 0; k < req.length; k++){
+      var id = req[k].item.id;
+      if(need[id] == null){ need[id] = {item: req[k].item, amount: 0}; list.push(need[id]); }
+      need[id].amount += req[k].amount * Vars.state.rules.buildCostMultiplier;
+    }
+  }
+  var core = Vars.player.team().core();
+  for(var j = 0; j < list.length; j++){
+    list[j].amount = Math.ceil(list[j].amount);
+    list[j].have = core == null ? 0 : core.items.get(list[j].item);
+  }
+  return list;
+}
+
+// ---------- auto ohno ----------
+var ohnoAt = 0;
+function ohnoTick(){
+  if(!S.ohno || !Vars.net.active() || Time.millis() - ohnoAt < S.ohnoGap * 1000) return;
+  ohnoAt = Time.millis();
+  Call.sendChatMessage(S.ohnoCmd);
+}
+
+// ---------- auto votekick after repairing someone's damage ----------
+var vkDone = {}, vkAt = 0;
+function vkCheck(){
+  if(!S.vkAuto || !Vars.net.active() || Time.millis() - vkAt < 60000) return;
+  var count = {};
+  for(var i = 0; i < removed.length; i++) if(removed[i].sent) count[removed[i].pid] = (count[removed[i].pid] || 0) + 1;
+  for(var id in count){
+    if(vkDone[id] || count[id] < S.vkMin) continue;
+    var p = Groups.player.getByID(Number(id));
+    if(p == null || p == Vars.player || p.admin || isTrusted(p)) continue;
+    vkDone[id] = true; vkAt = Time.millis();
+    Call.sendChatMessage("/votekick #" + p.id + " griefing: removed " + count[id] + " blocks");
+    toast("Started a votekick on " + dname(p));
+    return;
+  }
+}
+
+// ---------- delete what a picked player builds ----------
+var delFrom = {}, delJobs = [], delAt = 0;
+function blockAt(b){ return b.block instanceof Packages.mindustry.world.blocks.ConstructBlock ? b.current : b.block; }
+
+Events.on(EventType.BlockBuildBeginEvent, e => {
+  try{
+    if(e.breaking || e.unit == null || !e.unit.isPlayer() || e.team != Vars.player.team()) return;
+    var pl = e.unit.getPlayer(), cb = e.tile.build;
+    if(pl == null || pl == Vars.player || !delFrom[pl.id] || pl.admin || isTrusted(pl) || cb == null) return;
+    delJobs = delJobs.filter(j => !(j.x == e.tile.x && j.y == e.tile.y));
+    delJobs.push({x: e.tile.x, y: e.tile.y, block: blockAt(cb)});
+    delAt = 0;
+  }catch(err){ Log.err(err); }
+});
+
+// keeps a break plan in the planner until each of their blocks is gone
+function delTick(){
+  if(delJobs.length == 0 || !alive() || !me().canBuild() || Time.millis() - delAt < 500) return;
+  delAt = Time.millis();
+  var u = me(), planned = {}, added = false;
+  for(var i = 0; i < u.plans.size; i++){
+    var pl = u.plans.get(i);
+    if(pl.breaking) planned[pl.x + "," + pl.y] = true;
+  }
+  delJobs = delJobs.filter(j => {
+    var b = Vars.world.build(j.x, j.y);
+    return b != null && b.team == Vars.player.team() && blockAt(b) == j.block;
+  });
+  for(var k = 0; k < delJobs.length; k++){
+    var j = delJobs[k];
+    if(planned[j.x + "," + j.y]) continue;
+    if(!added){ dropCopied(u); added = true; }
+    u.addBuild(new BuildPlan(j.x, j.y), false);
+  }
+  if(added){ u.updateBuilding = true; ourPlan = null; plannerSkipUntil = 0; }
+}
+
+function delStop(){
+  if(alive()){
+    var u = me();
+    for(var i = u.plans.size - 1; i >= 0; i--){
+      var pl = u.plans.get(i);
+      for(var k = 0; k < delJobs.length; k++)
+        if(pl.breaking && pl.x == delJobs[k].x && pl.y == delJobs[k].y){ u.plans.remove(pl, true); break; }
+    }
+  }
+  delFrom = {}; delJobs = [];
 }
 
 // ---------- building helpers ----------
@@ -2002,8 +2185,9 @@ Events.on(EventType.ClientLoadEvent, e => {
       barToggle(icons, "add", "Heal", "heal");
       barToggle(icons, "eye", "Me", "camFollow");
       barButton(icons, "zoom", "Watch", openWatch);
+      barToggle(icons, "noIcon", "Ohno", "ohno");
       barToggle(icons, "chartBar", "Stats", "monitor");
-      barButton(icons, "cancel", "Stop", () => { S.assist = false; S.mine = false; S.rebuild = false; S.goCore = false; S.heal = false; gotoPos = null; viewBack(); cancelRebuild(); });
+      barButton(icons, "cancel", "Stop", () => { S.assist = false; S.mine = false; S.rebuild = false; S.goCore = false; S.heal = false; S.ohno = false; gotoPos = null; viewBack(); cancelRebuild(); delStop(); });
       barButton(icons, null, "-", () => { S.barMin = true; Core.settings.put("mt-min", true); Core.app.post(mkRun(() => buildBar())); });
       holder.row();
       smallLabel(holder.label(mkProv(() => statusText())).colspan(10).left().width(340).wrap());
@@ -2288,11 +2472,10 @@ Events.on(EventType.ClientLoadEvent, e => {
     toggle(p, "Mine what the helped player mines", "mineMatch");
     toggle(p, "Circle around the ore while mining", "mineCircle");
     btn(p, "Mine item: " + MINE_CHOICES[S.mineIdx] + " (tap to change)", () => { S.mineIdx = (S.mineIdx + 1) % MINE_CHOICES.length; autoItem = null; curItemAt = 0; refresh(); });
-    btn(p, "Only mine within " + (S.mineMaxTiles >= 9999 ? "any distance" : S.mineMaxTiles + " tiles") + " of the core (tap to change)", () => {
-      S.mineMaxTiles = MINE_DIST[(MINE_DIST.indexOf(S.mineMaxTiles) + 1) % MINE_DIST.length];
-      nearCache = {}; oreTile = null; oreRetryAt = 0; curItemAt = 0;
-      refresh();
-    });
+    slide(p, "Speed flying to ore and core (% of unit speed)", "mineTravel", 20, 100, 5);
+    slide(p, "Circle speed at the ore (% of unit speed)", "mineSpin", 10, 100, 5);
+    slide(p, "Circle radius at the ore (tiles)", "mineOrbit", 1, 6, 1);
+    slide(p, "Only mine within this many tiles of the core", "mineMaxTiles", 10, 500, 10);
     btn(p, "What can my unit mine here?", () => { Vars.ui.showInfoToast("This unit can mine: " + minableNow(), 5); });
   }
 
@@ -2417,6 +2600,35 @@ Events.on(EventType.ClientLoadEvent, e => {
       (function(d){
         btn(p, "[scarlet]" + d.msg + "[] (tap to look)", () => { menu.hide(); goToSpot({x: d.x, y: d.y}); });
       })(dangers[dn]);
+    }
+    var changed = [];
+    for(var key2 in cfgChanges) if(cfgStill(cfgChanges[key2])) changed.push(cfgChanges[key2]);
+    toggle(p, "Warn when someone changes a sorter, unloader or bridge", "griefConfig");
+    if(changed.length > 0){
+      btn(p, "Put back all " + changed.length + " changed setting(s)", () => { cfgFix = changed.slice(); toast("Restoring " + cfgFix.length); });
+      for(var h = 0; h < Math.min(changed.length, 10); h++){
+        (function(c){
+          btn(p, "Put back " + c.block.localizedName + " @" + c.x + "," + c.y + " (" + c.name + ")", () => { cfgFix.push(c); });
+        })(changed[h]);
+      }
+    }
+    toggle(p, "Auto votekick the remover when I rebuild their damage", "vkAuto");
+    slide(p, "Blocks removed before votekicking", "vkMin", 3, 50, 1);
+    p.add("Delete what these players build (tap to turn on or off):").left().wrap().growX().row();
+    Groups.player.each(mkCons(o => {
+      if(o == Vars.player || o.team() != Vars.player.team() || o.admin || isTrusted(o)) return;
+      btn(p, (delFrom[o.id] ? "[scarlet]ON[] " : "") + dname(o), () => {
+        if(delFrom[o.id]) delete delFrom[o.id]; else delFrom[o.id] = true;
+        refresh();
+      });
+    }));
+    var cost = rebuildCost();
+    if(cost.length > 0){
+      p.add("Cost to rebuild what's missing (core has):").left().row();
+      for(var m2 = 0; m2 < cost.length; m2++){
+        var it2 = cost[m2], short2 = it2.amount - it2.have;
+        p.add(it2.item.localizedName + ": " + it2.amount + " (" + it2.have + ")" + (short2 > 0 ? " [scarlet]short " + short2 + "[]" : " [green]ok[]")).left().wrap().growX().row();
+      }
     }
     if(griefLog.length == 0) p.add("No warnings yet").left().row();
     for(var j = 0; j < griefLog.length; j++) p.add(griefLog[j]).left().wrap().growX().row();
@@ -2551,6 +2763,16 @@ Events.on(EventType.ClientLoadEvent, e => {
   function tabWork(p){ tabBuild(p); tabMine(p); }
   function tabMyUnits(p){ tabUnit(p); group(p, "g-squad", "Command my other units", tabSquad); }
   function tabMore(p){
+    section(p, "Auto ohno", "Sends the command in chat over and over while the Ohno button is on.");
+    toggle(p, "Auto ohno", "ohno");
+    btn(p, "Command: " + S.ohnoCmd + " (tap to change)", () => {
+      Vars.ui.showTextInput("Auto ohno", "Chat command to send", 40, S.ohnoCmd, new Packages.arc.func.Cons({get: t => {
+        var cmd = String(t).trim();
+        if(cmd.charAt(0) == "/"){ S.ohnoCmd = cmd; refresh(); }
+        else toast("The command has to start with /");
+      }}));
+    });
+    slide(p, "Seconds between sends", "ohnoGap", 0.5, 10, 0.5);
     tabView(p);
     group(p, "g-stats", "Core items and power", tabStats);
     group(p, "g-users", "Trusted people and mod users", tabUsers);
